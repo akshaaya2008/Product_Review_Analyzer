@@ -1,3 +1,4 @@
+
 import os
 import re
 import sqlite3
@@ -39,7 +40,7 @@ st.set_page_config(
 
 APP_TITLE = "Smart Product Review Analyzer"
 DB_CANDIDATES = ["product_reviews.db", "reviews.db"]
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 POSITIVE_COLOR = "#16A34A"
 NEUTRAL_COLOR = "#EAB308"
@@ -163,15 +164,13 @@ def count_reviews_in_database(path):
         return -1
     try:
         with sqlite3.connect(path) as conn:
-            tables = pd.read_sql_query(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='reviews'",
-                conn,
-            )
-            if tables.empty:
+            cur = conn.cursor()
+            table = cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='reviews'"
+            ).fetchone()
+            if table is None:
                 return 0
-            return int(pd.read_sql_query(
-                "SELECT COUNT(*) AS total FROM reviews", conn
-            ).iloc[0]["total"])
+            return int(cur.execute("SELECT COUNT(*) FROM reviews").fetchone()[0])
     except Exception:
         return -1
 
@@ -186,7 +185,13 @@ def choose_database():
     return existing[0][1]
 
 
-DB_PATH = choose_database()
+@st.cache_resource
+def get_selected_database():
+    """Choose the database once per Streamlit server session."""
+    return choose_database()
+
+
+DB_PATH = get_selected_database()
 
 CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS reviews (
@@ -315,8 +320,9 @@ def get_connection():
     return sqlite3.connect(DB_PATH, timeout=30)
 
 
+@st.cache_data(ttl=10, show_spinner=False)
 def load_reviews():
-    create_database()
+    """Load reviews once and reuse the result between Streamlit reruns."""
     with get_connection() as conn:
         df = pd.read_sql_query(
             """SELECT review_id, customer_id, customer_name, product_name,
@@ -351,18 +357,21 @@ def save_review(customer_id, customer_name, product_name, rating, review_text):
             ),
         )
         conn.commit()
+    load_reviews.clear()
 
 
 def delete_review(review_id):
     with get_connection() as conn:
         conn.execute("DELETE FROM reviews WHERE review_id = ?", (int(review_id),))
         conn.commit()
+    load_reviews.clear()
 
 
 # ============================================================
 # 4. DATA HELPERS AND CHARTS
 # ============================================================
 
+@st.cache_data(show_spinner=False)
 def product_summary(df):
     if df.empty:
         return pd.DataFrame(columns=[
@@ -448,57 +457,90 @@ def show_product_charts(product_df, product_name):
 # ============================================================
 
 def generate_ai_summary(product_name, product_df, api_key):
+    """Generate a concise AI summary only when the user requests it."""
     if not api_key:
         st.warning("Enter your Gemini API key in the sidebar to generate AI insights.")
         return
     if genai is None:
-        st.error("Google GenAI package is missing. Install it with: python -m pip install google-genai")
+        st.error("Google GenAI package is missing. Install it with: python -m pip install --upgrade google-genai")
         return
     if product_df.empty:
         st.info("There are no reviews for this product yet.")
         return
 
+    # Use a limited, recent sample to reduce request size and response time.
     review_lines = []
-    for row in product_df.head(100).itertuples(index=False):
+    for row in product_df.head(40).itertuples(index=False):
+        review_text = re.sub(r"\s+", " ", str(row.review))[:500]
         review_lines.append(
-            f"Rating: {row.rating}/5 | Rating-based sentiment: {row.sentiment} | Review: {row.review}"
+            f"Rating: {float(row.rating):.1f}/5 | "
+            f"Sentiment: {row.sentiment} | Review: {review_text}"
         )
 
     prompt = f"""
 You are a careful customer-feedback analyst.
-Analyze the reviews for this product: {product_name}
+Analyze customer reviews for this product: {product_name}
 
-Important rules:
-- The sentiment label supplied for each review is calculated from its numeric rating.
-- Do not change or override those labels.
-- Do not invent customer statements, features, or statistics.
-- If there is not enough evidence for a conclusion, say so.
-- Summarize themes in clear, practical language.
+Rules:
+- Sentiment labels are calculated from numeric ratings. Do not change them.
+- Do not invent customer statements, product features, or statistics.
+- Base conclusions only on the supplied reviews.
+- If evidence is limited, clearly say so.
+- Keep the response concise and practical.
 
-Provide these headings:
+Use these headings:
 1. What customers like
 2. What customers dislike
 3. Common complaints
 4. Suggested product improvements
 5. Overall customer satisfaction
 
-Review data:
+Analyze the following recent sample of up to 40 reviews:
 {chr(10).join(review_lines)}
 """
+
     try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-        )
+        with st.spinner("Analyzing customer feedback with Gemini..."):
+            client = genai.Client(api_key=api_key)
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+            )
+
         answer = getattr(response, "text", None)
-        if answer:
+        if answer and answer.strip():
             st.markdown(answer)
         else:
-            st.warning("The AI service returned an empty response.")
+            st.warning("Gemini returned an empty response. Try again or check model access.")
+
     except Exception as exc:
-        st.error(f"Gemini request failed: {exc}")
-        st.caption("Check the API key, internet connection, and model availability.")
+        # Never display the API key, even if an SDK exception includes it.
+        error_text = str(exc).replace(api_key, "[API KEY HIDDEN]")
+        lower_error = error_text.lower()
+
+        if "404" in lower_error or "not found" in lower_error or ("model" in lower_error and "not" in lower_error):
+            st.error(
+                f"The Gemini model '{GEMINI_MODEL}' is unavailable for this API key or endpoint. "
+                "Check model access in Google AI Studio."
+            )
+        elif "401" in lower_error or "403" in lower_error or "api key" in lower_error or "permission" in lower_error:
+            st.error(
+                "Gemini authentication failed. Check that the API key is correct, active, "
+                "and permitted to use the Gemini API."
+            )
+        elif "429" in lower_error or "quota" in lower_error or "resource_exhausted" in lower_error:
+            st.error(
+                "Gemini request quota or rate limit reached. Wait and try again, "
+                "or review the quota for your API key."
+            )
+        elif "ssl" in lower_error or "certificate" in lower_error or "connect" in lower_error or "timeout" in lower_error:
+            st.error(
+                "Gemini could not connect. Check your internet connection, proxy, "
+                "firewall and system certificate configuration."
+            )
+        else:
+            st.error("Gemini could not complete the request.")
+        st.caption(f"Technical details: {error_text[:700]}")
 
 
 # ============================================================
@@ -593,8 +635,15 @@ def create_pdf_report(df):
 # 7. STARTUP AND GLOBAL DATA
 # ============================================================
 
-try:
+@st.cache_resource
+def initialize_database_once():
+    """Create or migrate the database once per Streamlit server session."""
     create_database()
+    return True
+
+
+try:
+    initialize_database_once()
     df = load_reviews()
 except Exception as exc:
     st.error(f"Database startup error: {exc}")
@@ -630,11 +679,17 @@ with st.sidebar:
 
     st.divider()
     st.markdown("## 🤖 AI Settings")
+    try:
+        saved_api_key = st.secrets.get("GEMINI_API_KEY", "")
+    except Exception:
+        saved_api_key = ""
+
     api_key = st.text_input(
         "Gemini API Key",
         type="password",
         placeholder="Enter your API key",
-        help="The key is used only when you request an AI summary.",
+        value=saved_api_key,
+        help="The key is used only when you request an AI summary. It is not displayed in plain text.",
     )
     st.caption("AI summaries are optional. Other application features work without an API key.")
 
@@ -682,46 +737,53 @@ if page == "Dashboard":
 
         st.divider()
         st.subheader("📊 Individual Product Analysis")
-        for product_name in sorted(df["product_name"].dropna().unique()):
-            product_df = df[df["product_name"] == product_name].copy()
-            positive = int((product_df["sentiment"] == "Positive").sum())
-            neutral = int((product_df["sentiment"] == "Neutral").sum())
-            negative = int((product_df["sentiment"] == "Negative").sum())
+        st.caption("Select one product at a time. This avoids rendering charts for every product on each dashboard refresh.")
+        product_names = sorted(df["product_name"].dropna().unique())
+        selected_product = st.selectbox(
+            "Choose a product to view detailed analytics",
+            product_names,
+            key="detail_product_select",
+        )
+        product_df = df[df["product_name"] == selected_product].copy()
 
-            with st.container(border=True):
-                st.markdown(f"### 📦 {product_name}")
-                st.markdown("**Product Review Overview**")
-                cols = st.columns(5)
-                cols[0].metric("Total Reviews", len(product_df))
-                cols[1].metric("Unique Customers", product_df["customer_id"].nunique())
-                cols[2].metric("Positive", positive)
-                cols[3].metric("Neutral", neutral)
-                cols[4].metric("Negative", negative)
+        positive = int((product_df["sentiment"] == "Positive").sum())
+        neutral = int((product_df["sentiment"] == "Neutral").sum())
+        negative = int((product_df["sentiment"] == "Negative").sum())
 
-                st.markdown("**Customer Review Contributions**")
-                contributions = (
-                    product_df.groupby(["customer_id", "customer_name"])
-                    .size().reset_index(name="Review Count")
-                    .sort_values("Review Count", ascending=False)
-                )
-                st.dataframe(contributions, use_container_width=True, hide_index=True)
+        with st.container(border=True):
+            st.markdown(f"### 📦 {selected_product}")
+            st.markdown("**Product Review Overview**")
+            cols = st.columns(5)
+            cols[0].metric("Total Reviews", len(product_df))
+            cols[1].metric("Unique Customers", product_df["customer_id"].nunique())
+            cols[2].metric("Positive", positive)
+            cols[3].metric("Neutral", neutral)
+            cols[4].metric("Negative", negative)
 
-                show_product_charts(product_df, product_name)
+            st.markdown("**Customer Review Contributions**")
+            contributions = (
+                product_df.groupby(["customer_id", "customer_name"])
+                .size().reset_index(name="Review Count")
+                .sort_values("Review Count", ascending=False)
+            )
+            st.dataframe(contributions, use_container_width=True, hide_index=True)
 
-                with st.expander(f"View all reviews for {product_name}"):
-                    display_df = product_df[[
-                        "review_id", "customer_id", "customer_name", "rating",
-                        "sentiment", "review", "created_at"
-                    ]].rename(columns={
-                        "review_id": "Review ID",
-                        "customer_id": "Customer ID",
-                        "customer_name": "Customer Name",
-                        "rating": "Rating",
-                        "sentiment": "Sentiment",
-                        "review": "Review",
-                        "created_at": "Date",
-                    })
-                    st.dataframe(display_df, use_container_width=True, hide_index=True)
+            show_product_charts(product_df, selected_product)
+
+            with st.expander(f"View all reviews for {selected_product}"):
+                display_df = product_df[[
+                    "review_id", "customer_id", "customer_name", "rating",
+                    "sentiment", "review", "created_at"
+                ]].rename(columns={
+                    "review_id": "Review ID",
+                    "customer_id": "Customer ID",
+                    "customer_name": "Customer Name",
+                    "rating": "Rating",
+                    "sentiment": "Sentiment",
+                    "review": "Review",
+                    "created_at": "Date",
+                })
+                st.dataframe(display_df, use_container_width=True, hide_index=True)
 
         st.divider()
         st.subheader("🤖 AI-Powered Product Insights")

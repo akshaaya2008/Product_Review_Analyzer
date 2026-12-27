@@ -4,4 +4,4 @@ matplotlib
 nltk
 textblob
 reportlab
-google-genai
+google-genai>=2.0.0
